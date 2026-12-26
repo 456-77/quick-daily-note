@@ -26,6 +26,10 @@ export interface TodoItem {
    * 「云端新增」又加回来。标记删除再定期清理才安全。
    */
   deleted?: boolean;
+  /** 单独提醒：提前几天提醒（0 = 待办日期当天；未设置则不单独提醒） */
+  remindDays?: number;
+  /** 单独提醒时间 HH:mm */
+  remindTime?: string;
 }
 
 export interface TodoSnapshot {
@@ -95,14 +99,22 @@ export interface MergeResult {
  * 规则（按 id 对齐）：
  * - 两侧都有 → 取 updatedAt 更大的一侧（含它的日期归属与删除标记）
  * - 只有一侧有 → 直接保留（新增）
- * - 结果里过滤掉墓碑，只含墓碑的日期整个丢掉
+ * - 墓碑**留在结果里**（TTL 内，见 TOMBSTONE_TTL_MS），过期的顺手清掉
  *
  * 「同一条被两边同时改」时后改的赢——文本不做逐字合并，
  * 但不会变成两条重复项。
+ *
+ * 墓碑为什么必须留在结果里（0.37.1 修复「同步待办老是重复添加」的根因）：
+ * 调用方会用合并结果**整份替换本地 todos**。若墓碑在这里被丢掉，本机刚打、
+ * 还没推到云端的墓碑就被自己销毁了——对端设备从没见过这次删除，下次合并会把
+ * 它的存活副本当「云端新增」收回来，删除就此复活；每天顺延一次就多一代。
+ * 墓碑留在本地对界面无害（渲染处处过滤 deleted），对协议是必需品：快照带着
+ * 它推上去，其它设备才能传播这次删除。
  */
 export function mergeTodos(
   local: Record<string, TodoItem[]>,
   remote: Record<string, TodoItem[]>,
+  now: number = Date.now(),
 ): MergeResult {
   const localIndex = indexById(local);
   const remoteIndex = indexById(remote);
@@ -125,7 +137,11 @@ export function mergeTodos(
     if (!l || l.item !== picked.item || l.date !== picked.date) changed = true;
 
     if (picked.item.deleted) {
-      // 墓碑不进结果（保留在各自本地，供下次比较）
+      // TTL 内的墓碑保留在结果里（等价于「本地记着这次删除」）；过期的说明
+      // 各设备早已同步过，顺手从状态里清掉，不让数据无限堆积。
+      if (now - picked.item.updatedAt <= TOMBSTONE_TTL_MS) {
+        (merged[picked.date] ??= []).push(picked.item);
+      }
       continue;
     }
     (merged[picked.date] ??= []).push(picked.item);

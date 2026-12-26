@@ -24,6 +24,8 @@ A daily-journal and todo companion plugin for Obsidian: one-click daily notes, a
 
 ### ⏰ Reminders
 - Scheduled prompts to add a todo, or to check the day's unfinished todos; clicking the notification opens the calendar panel.
+- **Per-todo reminders** — from a todo's ⋯ menu choose "Set reminder" (or click the reminder chip) to pick how many days ahead and at what time to remind you; clicking the notification jumps to that todo's date.
+- **Important days** — add solar or lunar important days (birthdays, anniversaries) in settings, with optional yearly repeat and reminders N days ahead at a chosen time; the calendar panel marks those days with a star and lists the month's important days.
 - **Email notifications** — when a todo is added, or the daily unfinished-todo check finds pending items, an email is sent to your custom mailbox (via Web3Forms, free tier ~250/month). Toggleable in settings; configure the Access Key from web3forms.com and your recipient email there.
 
 ### 📊 Weekly Review
@@ -156,11 +158,12 @@ Download the latest release from GitHub, and copy `main.js`, `manifest.json`, an
 | --- | --- |
 | Add-todo reminder | Off by default; 08:00 by default |
 | Unfinished-todo check | Off by default; 21:00 by default |
+| Important days | Solar or lunar dates, yearly repeat or one-time, optional reminders N days ahead at a set time; marked and listed in the calendar panel |
 
 ## Data & Privacy
 
-- All data is stored in your vault's `data.json`; nothing is uploaded to any server.
-- The only network request is weather data from [open-meteo.com](https://open-meteo.com) when weather recording is enabled (public API, no key, off by default).
+- All data is stored in `quick-daily-note.json` in your vault and the plugin's local `data.json`; nothing is uploaded to any server.
+- Network requests: weather data from [open-meteo.com](https://open-meteo.com) when weather recording is enabled (public API, no key, off by default); email delivery via [web3forms.com](https://web3forms.com) when email notifications are enabled.
 
 ## Compatibility
 

@@ -25,15 +25,8 @@ import {
   normalizePath,
 } from "obsidian";
 import { detectLanguage } from "./languageDetect";
-import { SyncDeviceState, SyncManager, SyncStatusKind, TODO_SYNC_PATH, normalizeSyncState } from "./sync";
-import {
-  TodoItem,
-  buildSnapshot,
-  liveItems,
-  mergeTodos,
-  newTodoId,
-  parseSnapshot,
-} from "./todos";
+import { Lunar, Solar } from "lunar-javascript";
+import { TodoItem, liveItems, newTodoId } from "./todos";
 
 /**
  * moment 类型兜底：obsidian 的 moment re-export 在部分审核环境（新版
@@ -63,6 +56,28 @@ const moment: QdnMomentStatic = obsidianMoment as unknown as QdnMomentStatic;
 
 const VIEW_TYPE = "quick-daily-note-view";
 
+/** 重要日（生日、纪念日等）：支持公历/农历、每年重复或一次性，可提前 N 天提醒 */
+interface ImportantDay {
+  id: string;
+  name: string;
+  /** solar=公历；lunar=农历 */
+  calendar: "solar" | "lunar";
+  /** 月（公历 1-12 / 农历 1-12） */
+  month: number;
+  /** 日（公历 1-31 / 农历 1-30） */
+  day: number;
+  /** 是否闰月（仅农历有效，如 2025 闰六月） */
+  leapMonth?: boolean;
+  /** 是否按年重复（生日/纪念日）；false 为一次性 */
+  repeat: boolean;
+  /** 一次性重要日的年份（公历年；农历为农历年），repeat=true 时忽略 */
+  year?: number;
+  /** 提前几天提醒（0 = 当天；未设置 = 当天） */
+  remindDaysBefore?: number;
+  /** 提醒时间 HH:mm（未设置 = 09:00） */
+  remindTime?: string;
+}
+
 interface QuickDailyNoteSettings {
   /** 日记存放文件夹，空字符串表示库根目录 */
   folder: string;
@@ -74,14 +89,7 @@ interface QuickDailyNoteSettings {
   dateFormat: string;
   /** 按日期关联的待办事项 */
   todos: Record<string, TodoItem[]>;
-  /**
-   * 待办最后一次修改时间（epoch ms）。
-   *
-   * 随库同步（存在 quick-daily-note.json），因此各设备看到的是同一个值。
-   * 云同步快照的 updatedAt 由它生成——若改用「每次生成时取当前时间」，
-   * 快照内容每轮都变，哈希永远不同，会导致插件每轮同步都推送、
-   * 进而用本机（可能落后的）待办覆盖掉其他设备的新数据。
-   */
+  /** 待办最后一次修改时间（epoch ms，随库同步存在 quick-daily-note.json） */
   todosUpdatedAt: number;
   /** 每天提醒添加待办 */
   todoReminderEnabled: boolean;
@@ -89,6 +97,8 @@ interface QuickDailyNoteSettings {
   /** 每天检查未完成待办并提醒 */
   checkReminderEnabled: boolean;
   checkReminderTime: string;
+  /** 重要日列表（公历/农历、按年重复或一次性） */
+  importantDays: ImportantDay[];
   /** 邮件通知总开关（经 Web3Forms 转发到自定义邮箱） */
   emailNotifyEnabled: boolean;
   /** Web3Forms access key */
@@ -172,6 +182,7 @@ const DEFAULT_SETTINGS: QuickDailyNoteSettings = {
   todoReminderTime: "08:00",
   checkReminderEnabled: false,
   checkReminderTime: "21:00",
+  importantDays: [],
   emailNotifyEnabled: false,
   emailAccessKey: "",
   autoDetectCodeLang: true,
@@ -208,6 +219,119 @@ const DEFAULT_SETTINGS: QuickDailyNoteSettings = {
   bgScale: 100,
   bgFit: "cover",
 };
+
+/** 单个提醒触发点（待办独立提醒 / 重要日提醒共用） */
+interface ReminderTrigger {
+  /** 已提醒记录的去重键 */
+  key: string;
+  /** 触发日 YYYY-MM-DD */
+  triggerDate: string;
+  /** 触发时刻 HH:mm */
+  time: string;
+  /** 点击通知后日历面板跳转的日期（settings.dateFormat 格式） */
+  jumpDate: string;
+  /** 通知文案 */
+  message: string;
+}
+
+/** HH:mm 规范化（'9:5' → '09:05'）；非法或空值返回 fallback */
+function normalizeReminderTime(time: string | undefined, fallback = "09:00"): string {
+  const m = /^(\d{1,2}):(\d{1,2})$/.exec((time ?? "").trim());
+  if (!m) return fallback;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (h < 0 || h > 23 || min < 0 || min > 59) return fallback;
+  return `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+}
+
+/** 公历日期合法性校验，合法返回 YYYY-MM-DD，否则 null */
+function isValidSolarDate(year: number, month: number, day: number): string | null {
+  if (!Number.isInteger(year) || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const iso = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  const m = moment(iso, "YYYY-MM-DD", true);
+  return m.isValid() && m.format("YYYY-MM-DD") === iso ? iso : null;
+}
+
+/**
+ * 农历月日 → 某农历年的公历日期 YYYY-MM-DD。
+ * leapMonth 为 true 时用负月份传给 lunar-javascript 表示闰月；
+ * 该年无此日期（小月三十、无该闰月）时返回 null（库会把溢出日期顺延，需回验）。
+ */
+function lunarToSolar(year: number, month: number, day: number, leapMonth: boolean): string | null {
+  if (!Number.isInteger(year) || month < 1 || month > 12 || day < 1 || day > 30) return null;
+  const attempt = (signedMonth: number, d: number): string | null => {
+    try {
+      const solar = Lunar.fromYmd(year, signedMonth, d).getSolar();
+      const check = Solar.fromYmd(solar.getYear(), solar.getMonth(), solar.getDay()).getLunar();
+      if (check.getYear() === year && check.getMonth() === signedMonth && check.getDay() === d) {
+        return solar.toYmd();
+      }
+    } catch {
+      // 该日期不存在
+    }
+    return null;
+  };
+  // 农历小月没有三十：按廿九过（腊月三十等生日在无三十的年份退回廿九）
+  const days = day === 30 ? [30, 29] : [day];
+  for (const d of days) {
+    const hit = attempt(leapMonth ? -month : month, d);
+    if (hit) return hit;
+  }
+  // 闰月并非每年都有：该年无此闰月时退回同月同日（普通月）
+  if (leapMonth) {
+    for (const d of days) {
+      const hit = attempt(month, d);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+/** 公历 YYYY-MM-DD → 农历 { year, month(负=闰月), day }；失败返回 null */
+function solarToLunarParts(
+  year: number,
+  month: number,
+  day: number
+): { year: number; month: number; day: number } | null {
+  try {
+    const lunar = Solar.fromYmd(year, month, day).getLunar();
+    return { year: lunar.getYear(), month: lunar.getMonth(), day: lunar.getDay() };
+  } catch {
+    return null;
+  }
+}
+
+/** 农历月日的中文显示（如 八月十五 / 闰六月初一） */
+function formatLunarMonthDay(month: number, day: number, leap = false): string {
+  const monthNames = ["", "正月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "冬月", "腊月"];
+  const dayNames = [
+    "", "初一", "初二", "初三", "初四", "初五", "初六", "初七", "初八", "初九", "初十",
+    "十一", "十二", "十三", "十四", "十五", "十六", "十七", "十八", "十九", "二十",
+    "廿一", "廿二", "廿三", "廿四", "廿五", "廿六", "廿七", "廿八", "廿九", "三十",
+  ];
+  return `${leap ? "闰" : ""}${monthNames[month] ?? `${month}月`}${dayNames[day] ?? day}`;
+}
+
+/** 待办提醒设置的短标签（如「当天 09:00」「提前 2 天 10:00」）；未设置返回空串 */
+function formatTodoReminder(item: TodoItem): string {
+  if (item.remindDays === undefined && !item.remindTime) return "";
+  const days = Math.max(0, Math.floor(Number(item.remindDays ?? 0)) || 0);
+  const time = normalizeReminderTime(item.remindTime);
+  return days === 0 ? `当天 ${time}` : `提前 ${days} 天 ${time}`;
+}
+
+/** 重要日的文字描述（设置列表 / 日历 tooltip 用） */
+function describeImportantDay(day: ImportantDay): string {
+  const dateText =
+    day.calendar === "lunar"
+      ? `农历${formatLunarMonthDay(day.month, day.day, !!day.leapMonth)}`
+      : `公历 ${day.month}月${day.day}日`;
+  const repeatText = day.repeat ? "每年" : day.year !== undefined ? `${day.year} 年` : "一次性";
+  const days = Math.max(0, Math.floor(Number(day.remindDaysBefore ?? 0)) || 0);
+  const time = normalizeReminderTime(day.remindTime);
+  const remindText = days === 0 ? `当天 ${time} 提醒` : `提前 ${days} 天 ${time} 提醒`;
+  return `${dateText} · ${repeatText} · ${remindText}`;
+}
 
 /** WMO 天气代码 -> 描述与图标（Open-Meteo） */
 const WMO_WEATHER: Record<number, { desc: string; icon: string }> = {
@@ -301,14 +425,6 @@ function getI18n(): typeof I18N.zh {
   return isZh ? I18N.zh : I18N.en;
 }
 
-/** 去掉整对包裹的引号（从终端/文档复制令牌时常见） */
-function stripQuotes(s: string): string {
-  if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
-    return s.slice(1, -1);
-  }
-  return s;
-}
-
 /** 图片扩展名集合（用于定位图片文件） */
 const IMAGE_EXTENSIONS = new Set([
   "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "ico", "tiff",
@@ -363,14 +479,14 @@ export default class QuickDailyNotePlugin extends Plugin {
     private cursorHistory = new Map<string, CursorSnapshot[]>();
     /** 各文件最近一次记录的光标，用于识别大幅跳转 */
     private lastCursors = new Map<string, EditorPosition>();
-  /** 云同步状态（每设备独立，持久化在本地 data.json 的 sync 键） */
-  syncState: SyncDeviceState = normalizeSyncState(undefined);
-  /** 本地 data.json 的原始内容（背景设置 + 同步状态等设备独立数据） */
+  /** 本地 data.json 的原始内容（背景设置等设备独立数据） */
   private localData: Record<string, unknown> = {};
-  /** 云同步管理器（loadSettings 成功后创建；设置页需要触发同步） */
-  syncManager: SyncManager | null = null;
-  /** 状态栏同步指示元素 */
-  private syncStatusEl: HTMLElement | null = null;
+  /** 已触发的提醒记录（设备本地 data.json：key → 触发日期 YYYY-MM-DD），避免重启后当天重复弹提醒 */
+  private reminderLog: Record<string, string> = {};
+  /** 正在写入库内状态文件的计数（写入期间忽略 vault modify → reload，避免读到半写/旧内容） */
+  private vaultStateWrites = 0;
+  /** 本插件最后一次写入库内状态文件的原文（reload 时与磁盘内容相同则跳过） */
+  private lastVaultStateWrite: string | null = null;
 
   async onload() {
     await this.loadSettings();
@@ -401,18 +517,6 @@ export default class QuickDailyNotePlugin extends Plugin {
     });
 
     this.updateHeadingCommand();
-
-    this.addCommand({
-      id: "sync-now",
-      name: "立即云同步",
-      callback: () => void this.syncManager?.syncNow("manual"),
-    });
-
-    this.addCommand({
-      id: "sync-full-repull",
-      name: "重置同步游标并全量拉取",
-      callback: () => this.syncManager?.resetCursorAndSync(),
-    });
 
     this.addCommand({
       id: "generate-weekly-review",
@@ -511,31 +615,13 @@ export default class QuickDailyNotePlugin extends Plugin {
 
     this.setupReminderTimer();
 
-    // 云同步：状态栏指示 + 事件钩子；布局就绪后延迟首次同步
-    this.syncStatusEl = this.addStatusBarItem();
-    this.syncStatusEl.addClass("mod-clickable");
-    this.syncStatusEl.addClass("qdn-sync-hidden");
-    this.syncStatusEl.addEventListener("click", () => void this.syncManager?.syncNow("manual"));
-    this.syncManager = new SyncManager(this.app, this.syncState, {
-      getFolder: () => this.settings.folder,
-      getVaultName: () => this.app.vault.getName(),
-      persist: () => this.saveLocalData(),
-      onStatus: (kind, detail) => this.updateSyncStatus(kind, detail),
-      getVirtualFiles: () => this.collectVirtualFiles(),
-      mergeVirtualFile: (path, content) => this.mergeRemoteVirtualFile(path, content),
-    });
-    this.syncManager.start();
-    this.app.workspace.onLayoutReady(() => this.syncManager?.beginStartupSync());
-    // 清掉旧实现留下的待办导出文件（现已改为纯内存同步，不落盘）
+    // 清掉旧版云同步遗留的待办导出文件
     this.app.workspace.onLayoutReady(() => void this.removeLegacyTodoFile());
 
     this.addSettingTab(new QuickDailyNoteSettingTab(this.app, this));
   }
 
   onunload() {
-    this.syncManager?.destroy();
-    this.syncManager = null;
-    this.syncStatusEl = null;
     this.imageObserver?.disconnect();
     this.imageObserver = null;
     document.removeEventListener("mouseover", this.handleCodeBlockHover);
@@ -572,6 +658,7 @@ export default class QuickDailyNotePlugin extends Plugin {
     document.body.style.removeProperty("--qdn-bg-titlebar");
     document.body.style.removeProperty("--qdn-titlebar-bg-size");
     document.body.style.removeProperty("--qdn-titlebar-bg-pos");
+    document.body.style.removeProperty("--qdn-top-z");
     this.stopTitlebarFrameLoop();
     this.destroyBgVideo();
   }
@@ -582,6 +669,12 @@ export default class QuickDailyNotePlugin extends Plugin {
    * 且该规则无配置开关可绕过（2.4.9 曾用 .quick-daily-note.json，实测不同步）。
    */
   private readonly stateFilePath = "quick-daily-note.json";
+  /**
+   * quick-note 应用（0.39.53 起）启动时会把仓库根的功能/设置文件迁进 .quicknote/。
+   * 本插件的状态文件被它搬走后根目录就读不到了，设置全部回退默认——这里作为
+   * 读取兜底（写入仍回根目录，保证 Remotely Save 这类同步能带上）。
+   */
+  private readonly quicknoteStateFilePath = ".quicknote/quick-daily-note.json";
   /** 旧点前缀状态文件（2.4.9 曾用 .quick-daily-note.json），仅作为迁移来源，加载后清理 */
   private readonly legacyStateFilePath = ".quick-daily-note.json";
 
@@ -605,10 +698,16 @@ export default class QuickDailyNotePlugin extends Plugin {
   async loadSettings() {
     const vaultState = await this.readVaultState();
     const local = (await this.loadData()) as
-      | (Partial<QuickDailyNoteSettings> & { bgLocalVersion?: number; sync?: Partial<SyncDeviceState> })
+      | (Partial<QuickDailyNoteSettings> & {
+          bgLocalVersion?: number;
+          reminderLog?: Record<string, string>;
+        })
       | null;
     this.localData = local ?? {};
-    this.syncState = normalizeSyncState(local?.sync);
+    // 云同步功能已移除：清掉旧版留在本机 data.json 里的账号/令牌
+    if ("sync" in this.localData) delete this.localData.sync;
+    this.reminderLog =
+      local?.reminderLog && typeof local.reminderLog === "object" ? { ...local.reminderLog } : {};
     if (vaultState) {
       // 库内文件优先（跨设备同步的唯一数据源）
       this.settings = Object.assign({}, DEFAULT_SETTINGS, vaultState);
@@ -616,12 +715,11 @@ export default class QuickDailyNotePlugin extends Plugin {
       // 旧版 data.json 兜底
       this.settings = Object.assign({}, DEFAULT_SETTINGS, local);
     }
-    if (local && local.bgLocalVersion === 1) {
-      // 本地 data.json 已是背景设置权威（此前已完成迁移）：覆盖同步值
-      this.applyLocalBackgroundOverrides(local);
-    }
-    // 无论数据来源，都确保写入新路径（剥离背景键），并清理旧点前缀文件；
-    // 首次迁移时以当前背景值播种本地 data.json 并打标（此后本地为权威，各设备独立）
+    // 背景设置以本机 data.json 为权威：无论是否完成过迁移，本地 bg 键都应覆盖同步文件
+    // （旧版只认 bgLocalVersion===1，导致升级后首次启动丢掉用户已设好的背景）
+    this.applyLocalBackgroundOverrides(local);
+    this.normalizeSettingsShape();
+    // 写入前若内容未变会跳过，避免无意义的 modify 事件触发 reloadFromVaultState
     await this.writeVaultState();
     await this.removeLegacyStateFile();
     await this.saveLocalData();
@@ -640,6 +738,13 @@ export default class QuickDailyNotePlugin extends Plugin {
     );
   }
 
+  /** 数组字段拷贝：Object.assign 是浅拷贝，直接沿用 DEFAULT_SETTINGS 的数组会与默认值互相污染 */
+  private normalizeSettingsShape(): void {
+    this.settings.importantDays = Array.isArray(this.settings.importantDays)
+      ? this.settings.importantDays.slice()
+      : [];
+  }
+
   /** 用本地 data.json 中的背景键覆盖当前设置（同步文件中的 bg 键一律忽略） */
   private applyLocalBackgroundOverrides(local: Partial<QuickDailyNoteSettings> | null): void {
     if (!local) return;
@@ -651,35 +756,24 @@ export default class QuickDailyNotePlugin extends Plugin {
     }
   }
 
-  /** 把背景设置与云同步状态写入本地 data.json（每设备独立，不随库同步；bgLocalVersion 标记迁移完成） */
+  /** 把背景设置等设备独立数据写入本地 data.json（不随库同步；bgLocalVersion 保留标记） */
   async saveLocalData(): Promise<void> {
-    const local: Record<string, unknown> = { ...this.localData, bgLocalVersion: 1, sync: this.syncState };
+    // 清理过期提醒记录（超过 30 天的触发记录没有保留意义）
+    const cutoff = moment().subtract(30, "day").format("YYYY-MM-DD");
+    for (const [key, firedOn] of Object.entries(this.reminderLog)) {
+      if (firedOn < cutoff) delete this.reminderLog[key];
+    }
+    const local: Record<string, unknown> = {
+      ...this.localData,
+      bgLocalVersion: 1,
+      reminderLog: this.reminderLog,
+    };
+    delete local.sync;
     for (const key of QuickDailyNotePlugin.DEVICE_LOCAL_KEYS) {
       local[key] = this.settings[key];
     }
     this.localData = local;
     await this.saveData(local);
-  }
-
-  /** 状态栏同步指示（off 隐藏；syncing/ok/error 显示对应状态，title 携带详情） */
-  private updateSyncStatus(kind: SyncStatusKind, detail?: string): void {
-    const el = this.syncStatusEl;
-    if (!el) return;
-    if (kind === "off") {
-      el.addClass("qdn-sync-hidden");
-      return;
-    }
-    el.removeClass("qdn-sync-hidden");
-    el.title = detail || "点击立即同步";
-    if (kind === "syncing") {
-      el.setText("⟳ 同步中");
-    } else if (kind === "ok") {
-      const t = new Date();
-      const hh = `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`;
-      el.setText(`✓ 已同步 ${hh}`);
-    } else {
-      el.setText("⚠ 同步失败");
-    }
   }
 
   /**
@@ -688,12 +782,23 @@ export default class QuickDailyNotePlugin extends Plugin {
    * getAbstractFileByPath 返回 null），基于索引的读取会误判文件不存在。
    */
   private async readVaultState(): Promise<Partial<QuickDailyNoteSettings> | null> {
-    for (const path of [this.stateFilePath, this.legacyStateFilePath]) {
+    const raw = await this.readVaultStateRaw();
+    if (raw === null) return null;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed === "object" && parsed !== null) return parsed;
+    } catch (err) {
+      console.warn("Quick Daily Note: 解析库内状态文件失败", err);
+    }
+    return null;
+  }
+
+  /** 按优先级读取库内状态文件原文（根目录 → .quicknote 迁移位置 → 旧点前缀文件） */
+  private async readVaultStateRaw(): Promise<string | null> {
+    for (const path of [this.stateFilePath, this.quicknoteStateFilePath, this.legacyStateFilePath]) {
       try {
         if (!(await this.app.vault.adapter.exists(path))) continue;
-        const raw = await this.app.vault.adapter.read(path);
-        const parsed: unknown = JSON.parse(raw);
-        if (typeof parsed === "object" && parsed !== null) return parsed;
+        return await this.app.vault.adapter.read(path);
       } catch (err) {
         console.warn("Quick Daily Note: 读取库内状态文件失败", path, err);
       }
@@ -708,26 +813,73 @@ export default class QuickDailyNotePlugin extends Plugin {
     for (const key of QuickDailyNotePlugin.DEVICE_LOCAL_KEYS) {
       delete shared[key];
     }
+    const json = JSON.stringify(shared, null, 2);
     try {
-      await this.app.vault.adapter.write(this.stateFilePath, JSON.stringify(shared, null, 2));
+      // 内容没变就不写：adapter.write 会触发 vault modify 事件 → reloadFromVaultState
+      if (this.lastVaultStateWrite === json) return;
+      if (await this.app.vault.adapter.exists(this.stateFilePath)) {
+        const current = await this.app.vault.adapter.read(this.stateFilePath);
+        if (current === json) {
+          this.lastVaultStateWrite = json;
+          return;
+        }
+      }
+      this.vaultStateWrites++;
+      try {
+        await this.app.vault.adapter.write(this.stateFilePath, json);
+        this.lastVaultStateWrite = json;
+      } finally {
+        this.vaultStateWrites--;
+      }
     } catch (err) {
       console.warn("Quick Daily Note: 写入库内状态文件失败", err);
     }
   }
 
-  /** 状态文件被外部（同步）更新后重载配置并刷新界面；背景设置保留本机值 */
+  /**
+   * 状态文件被外部（同步）更新后重载配置并刷新界面。
+   * 背景设置直接保留内存中的当前值，不重新读磁盘 data.json：状态文件写入会触发
+   * modify → 这里重载，若此时本地 data.json 还没落盘就可能读到旧值，把刚设好的背景打回默认。
+   */
   private async reloadFromVaultState(): Promise<void> {
-    const vaultState = await this.readVaultState();
-    if (!vaultState) return;
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, vaultState);
-    const local = (await this.loadData()) as
-      | (Partial<QuickDailyNoteSettings> & { bgLocalVersion?: number })
-      | null;
-    if (local && local.bgLocalVersion === 1) {
-      this.applyLocalBackgroundOverrides(local);
+    // 自己正在写状态文件：写入中途响应的 modify 事件读到的是旧内容/半写内容，
+    // 不能拿去覆盖内存里的设置（否则刚改的背景、待办、重要日会被打回旧值）
+    if (this.vaultStateWrites > 0) return;
+    const raw = await this.readVaultStateRaw();
+    if (raw === null) return;
+    // 就是自己刚写进去的内容 → 无需重载
+    if (raw === this.lastVaultStateWrite) return;
+    let vaultState: Partial<QuickDailyNoteSettings> | null = null;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed === "object" && parsed !== null) {
+        vaultState = parsed;
+      }
+    } catch {
+      return;
     }
+    if (!vaultState || this.sameSharedSettings(vaultState)) return;
+    const deviceLocal: Record<string, unknown> = {};
+    const current = this.settings as unknown as Record<string, unknown>;
+    for (const key of QuickDailyNotePlugin.DEVICE_LOCAL_KEYS) deviceLocal[key] = current[key];
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, vaultState);
+    Object.assign(this.settings, deviceLocal);
+    this.normalizeSettingsShape();
     this.settings.showHiddenFiles = !!this.vaultConfig().getConfig("showHiddenFiles");
     this.refreshViews();
+  }
+
+  /** 外部读到的状态文件内容与本机共享设置是否完全相同（设备本地键除外） */
+  private sameSharedSettings(vaultState: Partial<QuickDailyNoteSettings>): boolean {
+    const current = this.settings as unknown as Record<string, unknown>;
+    const other = vaultState as Record<string, unknown>;
+    const localKeys = new Set<string>(QuickDailyNotePlugin.DEVICE_LOCAL_KEYS);
+    const keys = new Set([...Object.keys(current), ...Object.keys(other)]);
+    for (const key of keys) {
+      if (localKeys.has(key)) continue;
+      if (JSON.stringify(current[key]) !== JSON.stringify(other[key])) return false;
+    }
+    return true;
   }
 
   /** 清理旧点前缀状态文件（确认新文件已写入后才删除，避免丢数据）；同样走 adapter 不依赖索引 */
@@ -751,9 +903,10 @@ export default class QuickDailyNotePlugin extends Plugin {
   }
 
   async saveSettings() {
-    // 共享配置写库内同步文件；背景设置每设备独立，写本地 data.json
-    await this.writeVaultState();
+    // 先落本地 data.json（背景设置权威），再写库内共享状态文件：
+    // 后者写入会触发 vault modify → reloadFromVaultState，此时本地已是最新值
     await this.saveLocalData();
+    await this.writeVaultState();
   }
 
   /** 是否已注册"设置标题等级"命令 */
@@ -1110,6 +1263,13 @@ export default class QuickDailyNotePlugin extends Plugin {
     document.body.style.setProperty(
       "--qdn-bg-top",
       `${titlebar ? titlebar.offsetHeight : 0}px`,
+    );
+    // 顶栏抬升层级：.titlebar 自带的 z-index 随 Obsidian 版本变化（30 → 60），
+    // 写死 31 会被盖住导致标签/侧栏开关看不见；按实际值 +1 注入
+    const titlebarZ = titlebar ? Number.parseInt(getComputedStyle(titlebar).zIndex, 10) : NaN;
+    document.body.style.setProperty(
+      "--qdn-top-z",
+      String(Number.isFinite(titlebarZ) ? Math.max(titlebarZ + 1, 31) : 31),
     );
     // 类切换兜底：仓库信息栏、编辑器工具栏等自带背景色的元素，CSS 级联可能被主题规则压掉，
     // 用高特异性类（html body 前缀）保证露出背景图；关闭背景时移除类
@@ -1695,6 +1855,183 @@ export default class QuickDailyNotePlugin extends Plugin {
     }
   }
 
+  /**
+   * 图片重命名后，把页面上仍指向旧路径的 img / 嵌入元素更新到新路径。
+   * 部分视图（实时预览的旧 DOM、未重渲染的阅读视图）不会立刻跟随 renameFile 重建，
+   * 这些元素还挂着旧 src / alt，再次点工具栏会按旧名找不到文件（「无法定位图片文件」）。
+   */
+  refreshRenamedImage(oldPath: string, newFile: TFile): void {
+    const oldKey = this.normPath(oldPath);
+    const oldName = oldPath.split("/").pop() ?? "";
+    const oldBase = oldName.replace(/\.\w+$/, "");
+    const newUrl = this.app.vault.adapter.getResourcePath(newFile.path);
+
+    for (const img of Array.from(document.querySelectorAll("img"))) {
+      const raw = img.getAttribute("src") || "";
+      let decoded = raw;
+      try {
+        decoded = decodeURIComponent(raw);
+      } catch {
+        // 保留原始值继续比较
+      }
+      const key = this.normPath(decoded);
+      const alt = (img.getAttribute("alt") || "").trim();
+      const srcHit = oldKey.length > 0 && key.includes(oldKey);
+      const altHit = alt === oldBase || alt === oldName;
+      if (!srcHit && !altHit) continue;
+      img.setAttribute("src", newUrl);
+      if (altHit) img.setAttribute("alt", newFile.basename);
+      const embed = img.closest(".internal-embed, .image-embed");
+      const embedSrc = embed?.getAttribute("src");
+      if (embed && embedSrc) {
+        const next = embedSrc
+          .split("/")
+          .map((seg) => (seg === oldName ? newFile.name : seg))
+          .join("/");
+        embed.setAttribute("src", next);
+      }
+    }
+    // 还没渲染出 img 的嵌入元素（延迟标签页）也把 src 更新掉
+    for (const embed of Array.from(document.querySelectorAll(".internal-embed, .image-embed"))) {
+      const embedSrc = embed.getAttribute("src");
+      if (!embedSrc) continue;
+      const norm = this.normPath(embedSrc);
+      if (norm === oldKey || norm === this.normPath(oldName)) embed.setAttribute("src", newFile.name);
+    }
+  }
+
+  /**
+   * 重命名图片并主动更新全库笔记里的引用链接，返回更新的笔记数。
+   * 不用 fileManager.renameFile：Obsidian 关闭「自动更新内部链接」时会弹确认框
+   * 等用户点选；这里直接 vault.rename 后自行改写链接，行为与设置无关、不打断操作。
+   */
+  async renameImageFile(file: TFile, newPath: string): Promise<number> {
+    const oldPath = file.path;
+    const oldName = file.name;
+    const oldBase = file.basename;
+    await this.app.vault.rename(file, newPath);
+    const newPathRel = file.path;
+    const newName = file.name;
+    const newBase = file.basename;
+    let updatedNotes = 0;
+    for (const note of this.app.vault.getMarkdownFiles()) {
+      try {
+        const changed = await this.updateImageLinksInNote(
+          note,
+          oldPath,
+          oldName,
+          oldBase,
+          newPathRel,
+          newName,
+          newBase
+        );
+        if (changed) updatedNotes++;
+      } catch (e) {
+        console.error(`Quick Daily Note: 更新图片链接失败（${note.path}）`, e);
+      }
+    }
+    this.refreshRenamedImage(oldPath, file);
+    return updatedNotes;
+  }
+
+  /** 链接目标是否指向旧图片（完整路径、带目录的文件名，或仅文件名） */
+  private isImageTargetForOld(
+    target: string,
+    oldPath: string,
+    oldName: string,
+    oldBase: string
+  ): boolean {
+    let p = target.trim();
+    try {
+      p = decodeURIComponent(p);
+    } catch {
+      // 保留原始值继续比较
+    }
+    p = p.replace(/^\.\//, "");
+    const norm = this.normPath(p);
+    if (norm === this.normPath(oldPath) || norm === this.normPath(oldName)) return true;
+    const last = norm.split("/").pop() ?? "";
+    return last === this.normPath(oldName) || last === oldBase.toLowerCase();
+  }
+
+  /**
+   * 改写单篇笔记中指向旧图片的所有引用（wiki 嵌入与 markdown 图片两种写法）；
+   * 代码块内不处理。返回是否修改了笔记。
+   */
+  private async updateImageLinksInNote(
+    note: TFile,
+    oldPath: string,
+    oldName: string,
+    oldBase: string,
+    newPath: string,
+    newName: string,
+    newBase: string
+  ): Promise<boolean> {
+    const content = await this.app.vault.read(note);
+    const oldLast = this.normPath(oldName).split("/").pop() ?? "";
+    // 快速跳过不可能引用旧图的笔记
+    if (!content.includes(oldName) && !content.includes(oldBase) && !content.toLowerCase().includes(oldLast)) {
+      return false;
+    }
+    let inFence = false;
+    let changed = false;
+    const newLines = content.split("\n").map((line) => {
+      if (/^\s*(```|~~~)/.test(line)) {
+        inFence = !inFence;
+        return line;
+      }
+      if (inFence) return line;
+      let next = line;
+      // wiki 嵌入：![[路径|尺寸或别名]]
+      next = next.replace(/!\[\[[^\]]*\]\]/g, (m) => {
+        const inner = m.slice(3, -2);
+        const parts = inner.split("|");
+        const target = parts[0];
+        if (!this.isImageTargetForOld(target, oldPath, oldName, oldBase)) return m;
+        const hasExt = /\.\w+$/.test(target);
+        const filePart = hasExt ? newName : newBase;
+        if (target.includes("/")) {
+          // 保留原有目录写法，只把最后一段文件名换成新名
+          parts[0] = target.slice(0, target.lastIndexOf("/") + 1) + filePart;
+        } else {
+          parts[0] = filePart;
+        }
+        changed = true;
+        return `![[${parts.join("|")}]]`;
+      });
+      // markdown 图片：![alt](路径 "title")
+      next = next.replace(/!\[[^\]]*\]\([^)]*\)/g, (m) => {
+        const mm = /^!\[([^\]]*)\]\(([^)]*)\)$/.exec(m);
+        if (!mm) return m;
+        const alt = mm[1];
+        const rawInner = mm[2];
+        const titleMatch = /\s+("[^"]*"|'[^']*')$/.exec(rawInner);
+        const titlePart = titleMatch ? rawInner.slice(titleMatch.index) : "";
+        const urlPart = (titleMatch ? rawInner.slice(0, titleMatch.index) : rawInner).trim();
+        if (!urlPart) return m;
+        let decoded = urlPart;
+        const wasEncoded = /%[0-9a-fA-F]{2}/.test(urlPart);
+        try {
+          decoded = decodeURIComponent(urlPart);
+        } catch {
+          // 保留原始值
+        }
+        const pathOnly = decoded.split(/[?#]/)[0];
+        if (!this.isImageTargetForOld(pathOnly, oldPath, oldName, oldBase)) return m;
+        const slash = pathOnly.lastIndexOf("/");
+        const dir = slash >= 0 ? pathOnly.slice(0, slash + 1) : "";
+        let nextUrl = dir + newName;
+        if (wasEncoded) nextUrl = encodeURI(nextUrl);
+        changed = true;
+        return `![${alt}](${nextUrl}${titlePart})`;
+      });
+      return next;
+    });
+    if (!changed) return false;
+    await this.app.vault.modify(note, newLines.join("\n"));
+    return true;
+  }
+
   /** 文件删除后，隐藏页面中已渲染的该图片（Obsidian 重渲染时按失效链接处理） */
   refreshRemovedImage(file: TFile): void {
     const fileKey = this.normPath(file.path);
@@ -2091,9 +2428,43 @@ export default class QuickDailyNotePlugin extends Plugin {
     clone.setAttribute("width", String(state.naturalW));
     clone.setAttribute("height", String(state.naturalH));
     clone.removeAttribute("style");
+    // 先内联计算样式，再转换 foreignObject（转换生成的 text 自带样式，不在内联范围内）
+    this.inlineComputedStyles(svg, clone);
     this.normalizeForeignObjects(svg, clone, state);
     const xml = new XMLSerializer().serializeToString(clone);
     return URL.createObjectURL(new Blob([xml], { type: "image/svg+xml;charset=utf-8" }));
+  }
+
+  /**
+   * SVG 作为独立图片加载时不会应用页面 CSS（主题变量失效 → 节点/文字 fill 退回黑色，
+   * 深色底上整张图全是黑块）。把宿主页面里各元素最终计算出的填充/描边/字体等
+   * 样式内联到克隆节点，导出的 SVG 就不再依赖外部样式表。
+   */
+  private inlineComputedStyles(src: SVGSVGElement, clone: SVGSVGElement): void {
+    const srcEls: Element[] = [src, ...Array.from(src.querySelectorAll("*"))];
+    const cloneEls: Element[] = [clone, ...Array.from(clone.querySelectorAll("*"))];
+    const props = [
+      "fill", "fill-opacity", "fill-rule",
+      "stroke", "stroke-opacity", "stroke-width", "stroke-dasharray",
+      "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
+      "opacity", "color", "visibility",
+      "font-family", "font-size", "font-weight", "font-style",
+      "text-anchor", "dominant-baseline",
+    ];
+    const count = Math.min(srcEls.length, cloneEls.length);
+    for (let i = 0; i < count; i++) {
+      const s = srcEls[i];
+      const c = cloneEls[i];
+      if (!(c instanceof SVGElement)) continue;
+      if (c.tagName.toLowerCase() === "style") continue;
+      if (s.closest("foreignObject")) continue;
+      const cs = getComputedStyle(s);
+      for (const prop of props) {
+        const value = cs.getPropertyValue(prop);
+        if (!value) continue;
+        c.style.setProperty(prop, value);
+      }
+    }
   }
 
   /**
@@ -2169,11 +2540,18 @@ export default class QuickDailyNotePlugin extends Plugin {
     return out;
   }
 
-  /** 取当前 Obsidian 主题的背景色，作为 PNG 画布底色 */
+  /** 取当前 Obsidian 主题的背景色，作为 PNG 画布底色（背景图模式下 body 是透明/半透明，退回主题实底） */
   private getBackgroundColor(): string {
-    const bg = getComputedStyle(document.body).backgroundColor;
-    if (bg && bg !== "rgba(0, 0, 0, 0)" && bg !== "transparent") return bg;
-    return document.body.classList.contains("theme-dark") ? "#1e1e1e" : "#ffffff";
+    const bodyStyle = getComputedStyle(document.body);
+    const bg = bodyStyle.backgroundColor;
+    const dark = document.body.classList.contains("theme-dark");
+    const fallback = dark ? "#1e1e1e" : "#ffffff";
+    if (/^rgb\(/.test(bg)) return bg; // 不透明 rgb
+    const rgba = /^rgba\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*\)$/.exec(bg);
+    if (rgba && Number(rgba[4]) >= 0.999) return `rgb(${rgba[1]}, ${rgba[2]}, ${rgba[3]})`;
+    const solid = bodyStyle.getPropertyValue("--background-primary").trim();
+    if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(solid)) return solid;
+    return fallback;
   }
 
   // ------------------------------------------------------------
@@ -3497,53 +3875,9 @@ export default class QuickDailyNotePlugin extends Plugin {
     return total;
   }
 
-  /**
-   * 提供给云同步的「虚拟文件」：待办数据只在内存里参与同步，不往库里落任何文件。
-   *
-   * 为什么不直接同步库内的 quick-daily-note.json：那份文件除了待办还混着
-   * emailAccessKey 等配置，整份上传等于把凭据送到服务端、再经接口回到浏览器。
-   * 这里只取 todos 一个字段，其余一概不出去。
-   */
-  private collectVirtualFiles(): Record<string, string> {
-    return {
-      // buildSnapshot 会顺手清理过期墓碑、统一条目顺序；
-      // updatedAt 用「待办最后修改时间」而不是当前时间——内容必须稳定，
-      // 否则哈希每轮都变，会退化成每轮同步都推、覆盖其他设备的数据
-      [TODO_SYNC_PATH]: buildSnapshot(this.settings.todos, this.settings.todosUpdatedAt),
-    };
-  }
-
-  /**
-   * 云端虚拟文件回流（双向同步的入口）。
-   *
-   * 待办走条目级合并：按 id 对齐云端与本地，取更新的那一侧，
-   * 所以网页端新增/勾选/删除的条目能回流到 Obsidian，反之亦然。
-   * 返回是否改动了本地数据——改了就要回推，让其他设备也拿到合并结果。
-   */
-  private mergeRemoteVirtualFile(path: string, content: string): boolean {
-    if (path !== TODO_SYNC_PATH) return false;
-    // 旧格式（version 1，条目没有 id）无法按条目对齐，本轮只推不拉，
-    // 等本机推上去把它覆盖成新格式
-    const snapshot = parseSnapshot(content);
-    if (!snapshot) return false;
-
-    const { todos, changed } = mergeTodos(this.settings.todos, snapshot.todos);
-    if (!changed) return false;
-
-    this.settings.todos = todos;
-    this.settings.todosUpdatedAt = Date.now();
-    void this.saveSettings();
-    this.refreshViews();
-    return true;
-  }
-
-  /**
-   * 待办发生变更后调用：打上修改时间戳并通知同步模块入队。
-   * 时间戳随库同步分发到各设备，是判断「谁的数据更新」的依据。
-   */
+  /** 待办发生变更后调用：打上修改时间戳（随库同步分发到各设备） */
   private markTodosChanged(): void {
     this.settings.todosUpdatedAt = Date.now();
-    this.syncManager?.touchVirtual();
   }
 
   /**
@@ -3573,9 +3907,9 @@ export default class QuickDailyNotePlugin extends Plugin {
     if (touched) void this.saveSettings();
   }
 
-  /** 老实现曾把待办写成库根文件，这里清掉遗留文件（现已改为纯内存同步） */
+  /** 旧版云同步曾把待办导出到库根文件，这里清掉遗留文件 */
   private async removeLegacyTodoFile(): Promise<void> {
-    const legacy = this.app.vault.getAbstractFileByPath(TODO_SYNC_PATH);
+    const legacy = this.app.vault.getAbstractFileByPath("daily-sync-todos.json");
     if (legacy instanceof TFile) {
       try {
         await this.app.vault.delete(legacy);
@@ -3785,6 +4119,25 @@ export default class QuickDailyNotePlugin extends Plugin {
     this.markTodosChanged();
   }
 
+  /** 设置/清除单条待办的独立提醒（remindDays=null 表示清除） */
+  async updateTodoReminder(dateStr: string, index: number, remindDays: number | null, remindTime?: string) {
+    const items = this.settings.todos[dateStr];
+    if (!items || !items[index]) return;
+    const item = items[index];
+    if (remindDays === null) {
+      delete item.remindDays;
+      delete item.remindTime;
+    } else {
+      item.remindDays = Math.max(0, Math.floor(Number(remindDays) || 0));
+      item.remindTime = normalizeReminderTime(remindTime);
+    }
+    item.updatedAt = Date.now();
+    await this.saveSettings();
+    this.setupReminderTimer();
+    this.refreshViews();
+    this.markTodosChanged();
+  }
+
    /**
    * 调整选中文本中的标题等级：最大标题（等级数字最小）变为 targetLevel，
    * 其余标题保持相对层级依次平移；选中文本中没有标题时返回 null。
@@ -3812,15 +4165,28 @@ export default class QuickDailyNotePlugin extends Plugin {
   }
 
   /**
-   * 设置定时提醒：每 30 秒检查一次是否到达提醒时间。
-   * 启用时若当天时间点已过，则当天不再提醒（从次日生效）。
+   * 设置定时提醒：每 30 秒检查一次是否到达各提醒时间点。
+   * 启用/设置时若当天时间点已过，则当天不再提醒（从次日生效）。
+   * 除全局的「添加待办」「检查未完成」提醒外，还负责每条待办的独立提醒与重要日提醒。
    */
   setupReminderTimer() {
     if (this.reminderTimerId !== null) {
       window.clearInterval(this.reminderTimerId);
       this.reminderTimerId = null;
     }
-    if (!this.settings.todoReminderEnabled && !this.settings.checkReminderEnabled) {
+
+    const hasTodoItemReminders = Object.keys(this.settings.todos).some((dateKey) =>
+      liveItems(this.settings.todos[dateKey]).some(
+        (item) => !item.done && (item.remindDays !== undefined || item.remindTime)
+      )
+    );
+    const hasAny =
+      this.settings.todoReminderEnabled ||
+      this.settings.checkReminderEnabled ||
+      this.settings.importantDays.length > 0 ||
+      hasTodoItemReminders;
+    if (!hasAny) {
+      void this.saveLocalData();
       return;
     }
 
@@ -3831,7 +4197,20 @@ export default class QuickDailyNotePlugin extends Plugin {
       nowTime >= this.settings.todoReminderTime ? todayStr : "";
     this.lastCheckReminderDate =
       nowTime >= this.settings.checkReminderTime ? todayStr : "";
-
+    // 待办独立提醒 / 重要日提醒：启动时把已过触发时机的记成已提醒，
+    // 避免刚打开软件就把今天早过点（或更早）的提醒补弹出来
+    let logChanged = false;
+    for (const trigger of [...this.collectTodoItemTriggers(), ...this.collectImportantDayTriggers()]) {
+      if (this.reminderLog[trigger.key]) continue;
+      if (
+        trigger.triggerDate < todayStr ||
+        (trigger.triggerDate === todayStr && nowTime >= trigger.time)
+      ) {
+        this.reminderLog[trigger.key] = todayStr;
+        logChanged = true;
+      }
+    }
+    if (logChanged) void this.saveLocalData();
     this.reminderTimerId = window.setInterval(() => this.checkReminders(), 30000);
   }
 
@@ -3847,15 +4226,7 @@ export default class QuickDailyNotePlugin extends Plugin {
       this.lastTodoReminderDate !== todayStr
     ) {
       this.lastTodoReminderDate = todayStr;
-      const notice = new Notice(
-        "该添加今天的待办事项了，点击打开日历面板",
-        10000
-      );
-      notice.messageEl.addClass("qdn-notice");
-      notice.messageEl.addEventListener("click", () => {
-        notice.hide();
-        void this.openCalendarView();
-      });
+      this.fireReminderNotice("该添加今天的待办事项了，点击打开日历面板");
     }
 
     if (
@@ -3866,15 +4237,7 @@ export default class QuickDailyNotePlugin extends Plugin {
       this.lastCheckReminderDate = todayStr;
       const pendingCount = this.countTodayPendingTodos();
       if (pendingCount > 0) {
-        const notice = new Notice(
-          `今天还有 ${pendingCount} 项待办未完成，点击打开日历面板`,
-          10000
-        );
-        notice.messageEl.addClass("qdn-notice");
-        notice.messageEl.addEventListener("click", () => {
-          notice.hide();
-          void this.openCalendarView();
-        });
+        this.fireReminderNotice(`今天还有 ${pendingCount} 项待办未完成，点击打开日历面板`);
         const pendingList = liveItems(this.settings.todos[moment().format(this.settings.dateFormat)])
           .filter((item) => !item.done)
           .map((item) => `- ${item.text}`)
@@ -3885,6 +4248,190 @@ export default class QuickDailyNotePlugin extends Plugin {
         );
       }
     }
+
+    // 每条待办的独立提醒 + 重要日提醒：到点且未提醒过 → 弹通知（记录到本地避免重复）
+    let fired = false;
+    for (const trigger of [...this.collectTodoItemTriggers(), ...this.collectImportantDayTriggers()]) {
+      if (trigger.triggerDate !== todayStr) continue;
+      if (nowTime < trigger.time) continue;
+      if (this.reminderLog[trigger.key]) continue;
+      this.reminderLog[trigger.key] = todayStr;
+      fired = true;
+      this.fireReminderNotice(trigger.message, trigger.jumpDate);
+    }
+    if (fired) void this.saveLocalData();
+  }
+
+  /** 弹出提醒通知；带 jumpDate 时点击打开日历面板并跳到该日期 */
+  private fireReminderNotice(message: string, jumpDate?: string) {
+    const notice = new Notice(message, 10000);
+    notice.messageEl.addClass("qdn-notice");
+    notice.messageEl.addEventListener("click", () => {
+      notice.hide();
+      if (jumpDate) void this.openCalendarAt(jumpDate);
+      else void this.openCalendarView();
+    });
+  }
+
+  /** 打开日历面板并跳到指定日期 */
+  async openCalendarAt(dateStr: string): Promise<void> {
+    await this.openCalendarView();
+    const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
+    const view = leaf?.view;
+    if (view instanceof CalendarView) view.jumpToDate(dateStr);
+  }
+
+  /** 收集每条待办的独立提醒触发点（带提前天数/时间的未完成待办） */
+  private collectTodoItemTriggers(): ReminderTrigger[] {
+    const out: ReminderTrigger[] = [];
+    const dateFormat = this.settings.dateFormat;
+    for (const [dateKey, items] of Object.entries(this.settings.todos)) {
+      let deadline = moment(dateKey, dateFormat, true);
+      if (!deadline.isValid()) deadline = moment(dateKey, "YYYY-MM-DD", true);
+      if (!deadline.isValid()) continue;
+      for (const item of liveItems(items)) {
+        if (item.done) continue;
+        if (item.remindDays === undefined && !item.remindTime) continue;
+        const days = Math.max(0, Math.floor(Number(item.remindDays ?? 0)) || 0);
+        const time = normalizeReminderTime(item.remindTime);
+        const triggerDate = deadline.clone().subtract(days, "day").format("YYYY-MM-DD");
+        const plain = item.text.replace(/\s+/g, " ").trim();
+        const dueText = days === 0 ? "今天到期" : `${days} 天后到期`;
+        out.push({
+          key: `todo:${item.id}:${triggerDate}`,
+          triggerDate,
+          time,
+          jumpDate: dateKey,
+          message: `待办提醒：${plain.length > 40 ? plain.slice(0, 40) + "…" : plain}（${dueText}）`,
+        });
+      }
+    }
+    return out;
+  }
+
+  /** 收集重要日的提醒触发点（取未来最近的一次 occurrence） */
+  private collectImportantDayTriggers(): ReminderTrigger[] {
+    const out: ReminderTrigger[] = [];
+    const now = moment();
+    const todayIso = now.format("YYYY-MM-DD");
+    const todayYear = Number(now.format("YYYY"));
+    const todayLunar = solarToLunarParts(todayYear, Number(now.format("MM")), Number(now.format("DD")));
+
+    for (const day of this.settings.importantDays) {
+      if (!day || !day.name) continue;
+      const remindDays = Math.max(0, Math.floor(Number(day.remindDaysBefore ?? 0)) || 0);
+      const time = normalizeReminderTime(day.remindTime);
+      const years: number[] = [];
+      if (day.repeat) {
+        if (day.calendar === "lunar") {
+          const base = todayLunar?.year ?? todayYear;
+          years.push(base - 1, base, base + 1);
+        } else {
+          years.push(todayYear - 1, todayYear, todayYear + 1);
+        }
+      } else if (day.year !== undefined) {
+        years.push(day.year);
+      }
+      const seen = new Set<string>();
+      const hits: { occ: string; triggerDate: string }[] = [];
+      for (const y of years) {
+        const occ = this.occurrenceOf(day, y);
+        if (!occ || seen.has(occ)) continue;
+        seen.add(occ);
+        const occMoment = moment(occ, "YYYY-MM-DD", true);
+        if (!occMoment.isValid()) continue;
+        hits.push({
+          occ,
+          triggerDate: occMoment.clone().subtract(remindDays, "day").format("YYYY-MM-DD"),
+        });
+      }
+      hits.sort((a, b) => (a.triggerDate < b.triggerDate ? -1 : a.triggerDate > b.triggerDate ? 1 : 0));
+      const picked = day.repeat ? hits.find((h) => h.triggerDate >= todayIso) : hits[0];
+      if (!picked) continue;
+      const occLabel = moment(picked.occ, "YYYY-MM-DD", true).format("MM-DD");
+      const leftText = moment(picked.occ, "YYYY-MM-DD", true).isSame(now.format("YYYY-MM-DD"), "day")
+        ? "就是今天"
+        : remindDays === 0
+          ? `就是今天（${occLabel}）`
+          : `还有 ${remindDays} 天（${occLabel}）`;
+      out.push({
+        key: `important:${day.id}:${picked.occ}`,
+        triggerDate: picked.triggerDate,
+        time,
+        jumpDate: moment(picked.occ, "YYYY-MM-DD", true).format(this.settings.dateFormat),
+        message: `重要日提醒：${day.name} ${leftText}`,
+      });
+    }
+    return out;
+  }
+
+  /** 重要日在某年的公历日期（repeat 时 year：公历年/农历年）；不存在返回 null */
+  private occurrenceOf(day: ImportantDay, year: number): string | null {
+    if (day.calendar === "lunar") {
+      return lunarToSolar(year, day.month, day.day, !!day.leapMonth);
+    }
+    return isValidSolarDate(year, day.month, day.day);
+  }
+
+  /** 某个公历日期（YYYY-MM-DD）对应的所有重要日（日历格标记与当月列表用） */
+  getImportantDaysOn(dateStr: string): ImportantDay[] {
+    const d = moment(dateStr, "YYYY-MM-DD", true);
+    if (!d.isValid()) return [];
+    const y = Number(d.format("YYYY"));
+    const mo = Number(d.format("MM"));
+    const da = Number(d.format("DD"));
+    const out: ImportantDay[] = [];
+    let lunarParts: { year: number; month: number; day: number } | null | undefined;
+    for (const day of this.settings.importantDays) {
+      if (!day || !day.name) continue;
+      if (day.calendar === "solar") {
+        if (day.month !== mo || day.day !== da) continue;
+        if (!day.repeat && day.year !== undefined && day.year !== y) continue;
+        out.push(day);
+      } else {
+        if (lunarParts === undefined) lunarParts = solarToLunarParts(y, mo, da);
+        if (!lunarParts) continue;
+        const expectedMonth = day.leapMonth ? -day.month : day.month;
+        if (lunarParts.month !== expectedMonth || lunarParts.day !== day.day) continue;
+        if (!day.repeat && day.year !== undefined && day.year !== lunarParts.year) continue;
+        out.push(day);
+      }
+    }
+    return out;
+  }
+
+  /** 某月内所有重要日（按日期升序）：{ date: YYYY-MM-DD, days }[] */
+  getImportantDaysInMonth(viewMoment: QdnMoment): { date: string; days: ImportantDay[] }[] {
+    const start = viewMoment.clone().startOf("month");
+    const dayCount = start.clone().endOf("month").date();
+    const result: { date: string; days: ImportantDay[] }[] = [];
+    for (let i = 0; i < dayCount; i++) {
+      const dateStr = start.clone().add(i, "day").format("YYYY-MM-DD");
+      const days = this.getImportantDaysOn(dateStr);
+      if (days.length > 0) result.push({ date: dateStr, days });
+    }
+    return result;
+  }
+
+  /** 新增或更新重要日 */
+  async saveImportantDay(day: ImportantDay): Promise<void> {
+    const list = this.settings.importantDays;
+    const idx = list.findIndex((d) => d.id === day.id);
+    if (idx >= 0) list[idx] = day;
+    else list.push(day);
+    await this.saveSettings();
+    this.setupReminderTimer();
+    this.refreshViews();
+  }
+
+  /** 删除重要日 */
+  async deleteImportantDay(id: string): Promise<void> {
+    const idx = this.settings.importantDays.findIndex((d) => d.id === id);
+    if (idx < 0) return;
+    this.settings.importantDays.splice(idx, 1);
+    await this.saveSettings();
+    this.setupReminderTimer();
+    this.refreshViews();
   }
 
   /** 统计当天日期的未完成待办数量 */
@@ -4059,8 +4606,8 @@ class CalendarView extends ItemView {
     this.render();
   }
 
-  /** 前缀语法把待办记到别的日子后，选中日与视图月份跟着跳过去。 */
-  private jumpToDate(dateStr: string) {
+  /** 前缀语法把待办记到别的日子后（或提醒通知点击后），选中日与视图月份跟着跳过去。 */
+  jumpToDate(dateStr: string) {
     this.selectedDate = dateStr;
     this.editingIndex = null;
     const target = moment(dateStr, this.plugin.settings.dateFormat, true);
@@ -4173,6 +4720,17 @@ class CalendarView extends ItemView {
         if (dateStr === this.selectedDate) cell.addClass("qdn-cal-selected");
         if (diarySet.has(dateStr)) cell.createSpan("qdn-cal-dot");
 
+        // 重要日标记（右上角小星）与 tooltip 说明
+        const specials = this.plugin.getImportantDaysOn(dateStr);
+        if (specials.length > 0) {
+          cell.addClass("qdn-cal-has-important");
+          cell.createSpan({ cls: "qdn-cal-important-mark", text: "★" });
+          const tip = specials
+            .map((d) => `${d.name}（${d.calendar === "lunar" ? `农历${formatLunarMonthDay(d.month, d.day, !!d.leapMonth)}` : `公历${d.month}月${d.day}日`}）`)
+            .join("、");
+          cell.setAttr("title", `${dateStr}\n重要日：${tip}`);
+        }
+
         cell.addEventListener("click", () => {
           // 单击仅切换选中日期与待办列表，不打开日记；同时退出上一行的编辑态，
           // 避免按原始下标定位的 editingIndex 落到新日期同下标的待办上
@@ -4188,6 +4746,35 @@ class CalendarView extends ItemView {
     }
 
     this.renderStats(wrapper);
+    this.renderImportantDays(wrapper);
+  }
+
+  /** 当月重要日列表（日历下方，点击选中对应日期） */
+  private renderImportantDays(wrapper: HTMLElement) {
+    const monthDays = this.plugin.getImportantDaysInMonth(this.viewMoment);
+    if (monthDays.length === 0) return;
+    const list = wrapper.createDiv("qdn-important-list");
+    const todayIso = moment().format("YYYY-MM-DD");
+    for (const row of monthDays) {
+      const item = list.createDiv("qdn-important-item");
+      if (row.date === todayIso) item.addClass("qdn-important-today");
+      item.setAttr("title", "点击选中该日期");
+      item.createSpan({
+        cls: "qdn-important-date",
+        text: moment(row.date, "YYYY-MM-DD", true).format("MM-DD"),
+      });
+      item.createSpan({
+        cls: "qdn-important-names",
+        text: row.days.map((d) => d.name).join("、"),
+      });
+      item.addEventListener("click", () => {
+        this.selectedDate = moment(row.date, "YYYY-MM-DD", true).format(
+          this.plugin.settings.dateFormat
+        );
+        this.editingIndex = null;
+        this.render();
+      });
+    }
   }
 
   /** 日记统计：本月天数 / 连续天数 / 今日字数 */
@@ -4399,6 +4986,20 @@ class CalendarView extends ItemView {
             this.render();
           });
 
+          // 已设置的独立提醒：行内小标签（点击可修改）
+          const remindLabel = formatTodoReminder(item);
+          if (remindLabel) {
+            const remindTag = row.createEl("button", {
+              text: `⏰ ${remindLabel}`,
+              cls: "qdn-todo-remind-tag",
+              attr: { type: "button", title: "点击修改提醒" },
+            });
+            remindTag.addEventListener("click", (evt) => {
+              evt.stopPropagation();
+              new TodoReminderModal(this.app, this.plugin, this.selectedDate, index).open();
+            });
+          }
+
           // 行尾固定 ⋯ 图标（始终占位，悬浮按钮式布局会导致聚焦/失焦时文本重排）
           const moreBtn = row.createEl("button", {
             text: "⋯",
@@ -4417,6 +5018,24 @@ class CalendarView extends ItemView {
                   this.render();
                 })
             );
+            menu.addItem((mi) =>
+              mi
+                .setTitle(remindLabel ? "修改提醒" : "设置提醒")
+                .setIcon("bell")
+                .onClick(() => {
+                  new TodoReminderModal(this.app, this.plugin, this.selectedDate, index).open();
+                })
+            );
+            if (remindLabel) {
+              menu.addItem((mi) =>
+                mi
+                  .setTitle("清除提醒")
+                  .setIcon("bell-off")
+                  .onClick(() => {
+                    void this.plugin.updateTodoReminder(this.selectedDate, index, null);
+                  })
+              );
+            }
             menu.addItem((mi) =>
               mi
                 .setTitle("复制")
@@ -4608,6 +5227,300 @@ class AddTodoModal extends Modal {
       .addEventListener("click", submit);
     // 移动端弹软键盘需要稍等布局完成
     window.setTimeout(() => input.focus(), 50);
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+/** 待办独立提醒设置弹窗：提前几天 + 提醒时间 */
+class TodoReminderModal extends Modal {
+  private plugin: QuickDailyNotePlugin;
+  private dateStr: string;
+  private index: number;
+
+  constructor(app: App, plugin: QuickDailyNotePlugin, dateStr: string, index: number) {
+    super(app);
+    this.plugin = plugin;
+    this.dateStr = dateStr;
+    this.index = index;
+  }
+
+  onOpen() {
+    const items = this.plugin.settings.todos[this.dateStr] ?? [];
+    const item = items[this.index];
+    const { contentEl } = this;
+    contentEl.addClass("qdn-modal");
+    contentEl.empty();
+    contentEl.createEl("h3", { text: `待办提醒 · ${this.dateStr}` });
+
+    contentEl.createDiv({ cls: "qdn-reminder-preview", text: item?.text ?? "" });
+
+    const daysRow = contentEl.createDiv("qdn-reminder-row");
+    daysRow.createSpan({ cls: "qdn-reminder-label", text: "提前提醒" });
+    const daysInput = daysRow.createEl("input", {
+      type: "number",
+      cls: "qdn-input qdn-reminder-number",
+      attr: { min: "0", max: "60", step: "1" },
+    });
+    daysInput.value = String(item?.remindDays ?? 0);
+    daysRow.createSpan({ cls: "qdn-reminder-unit", text: "天" });
+
+    const timeRow = contentEl.createDiv("qdn-reminder-row");
+    timeRow.createSpan({ cls: "qdn-reminder-label", text: "提醒时间" });
+    const timeInput = timeRow.createEl("input", { type: "time", cls: "qdn-input qdn-reminder-time" });
+    timeInput.value = normalizeReminderTime(item?.remindTime);
+
+    const hint = contentEl.createDiv("qdn-reminder-hint");
+    const updateHint = () => {
+      const deadline = moment(this.dateStr, this.plugin.settings.dateFormat, true);
+      const days = Math.max(0, Math.floor(Number(daysInput.value) || 0));
+      const time = normalizeReminderTime(timeInput.value);
+      if (!deadline.isValid()) {
+        hint.setText(`提醒时间：${time}`);
+        return;
+      }
+      const trigger = deadline.clone().subtract(days, "day").format("YYYY-MM-DD");
+      hint.setText(`将在 ${trigger} ${time} 提醒（待办日期 ${this.dateStr}）`);
+    };
+    updateHint();
+    daysInput.addEventListener("input", updateHint);
+    timeInput.addEventListener("input", updateHint);
+
+    const buttonRow = contentEl.createDiv("qdn-actions");
+    buttonRow
+      .createEl("button", { text: "保存", cls: "mod-cta" })
+      .addEventListener("click", () => void this.save(daysInput.value, timeInput.value));
+    if (item && (item.remindDays !== undefined || item.remindTime)) {
+      buttonRow
+        .createEl("button", { text: "清除提醒" })
+        .addEventListener("click", () => void this.clear());
+    }
+    buttonRow.createEl("button", { text: "取消" }).addEventListener("click", () => this.close());
+  }
+
+  private async save(daysValue: string, timeValue: string) {
+    const days = Math.floor(Number(daysValue) || 0);
+    if (!Number.isFinite(days) || days < 0 || days > 60) {
+      new Notice("提前天数请填 0-60");
+      return;
+    }
+    await this.plugin.updateTodoReminder(this.dateStr, this.index, days, timeValue);
+    this.close();
+  }
+
+  private async clear() {
+    await this.plugin.updateTodoReminder(this.dateStr, this.index, null);
+    this.close();
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+/** 重要日编辑弹窗（公历/农历、每年重复或一次性、提前提醒） */
+class ImportantDayModal extends Modal {
+  private plugin: QuickDailyNotePlugin;
+  private day: ImportantDay | null;
+  private onChanged?: () => void;
+
+  constructor(
+    app: App,
+    plugin: QuickDailyNotePlugin,
+    day: ImportantDay | null,
+    onChanged?: () => void
+  ) {
+    super(app);
+    this.plugin = plugin;
+    this.day = day;
+    this.onChanged = onChanged;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    const editing = this.day;
+    const nowYear = Number(moment().format("YYYY"));
+    contentEl.addClass("qdn-modal");
+    contentEl.addClass("qdn-important-modal");
+    contentEl.empty();
+    contentEl.createEl("h3", { text: editing ? "编辑重要日" : "添加重要日" });
+
+    const nameRow = contentEl.createDiv("qdn-important-row");
+    nameRow.createSpan({ cls: "qdn-important-label", text: "名称" });
+    const nameInput = nameRow.createEl("input", {
+      type: "text",
+      cls: "qdn-input qdn-important-name",
+      attr: { placeholder: "如：老婆生日" },
+    });
+    nameInput.value = editing?.name ?? "";
+
+    const calRow = contentEl.createDiv("qdn-important-row");
+    calRow.createSpan({ cls: "qdn-important-label", text: "历法" });
+    const calSelect = calRow.createEl("select", { cls: "qdn-input qdn-important-select" });
+    calSelect.createEl("option", { text: "公历", attr: { value: "solar" } });
+    calSelect.createEl("option", { text: "农历", attr: { value: "lunar" } });
+    calSelect.value = editing?.calendar ?? "solar";
+
+    const dateRow = contentEl.createDiv("qdn-important-row");
+    dateRow.createSpan({ cls: "qdn-important-label", text: "日期" });
+    const monthSelect = dateRow.createEl("select", { cls: "qdn-input qdn-important-select" });
+    for (let m = 1; m <= 12; m++) {
+      monthSelect.createEl("option", { text: `${m} 月`, attr: { value: String(m) } });
+    }
+    monthSelect.value = String(editing?.month ?? 1);
+    const daySelect = dateRow.createEl("select", { cls: "qdn-input qdn-important-select" });
+    const leapLabel = dateRow.createEl("label", { cls: "qdn-important-check" });
+    const leapBox = leapLabel.createEl("input", { type: "checkbox" });
+    leapBox.checked = !!editing?.leapMonth;
+    leapLabel.createSpan({ text: "闰月" });
+
+    const repeatRow = contentEl.createDiv("qdn-important-row");
+    repeatRow.createSpan({ cls: "qdn-important-label", text: "重复" });
+    const repeatLabel = repeatRow.createEl("label", { cls: "qdn-important-check" });
+    const repeatBox = repeatLabel.createEl("input", { type: "checkbox" });
+    repeatBox.checked = editing ? editing.repeat : true;
+    repeatLabel.createSpan({ text: "每年重复" });
+    const yearInput = repeatRow.createEl("input", {
+      type: "number",
+      cls: "qdn-input qdn-important-year",
+      attr: { min: "1901", max: "2099", step: "1", title: "一次性重要日的年份" },
+    });
+    yearInput.value = String(editing?.year ?? nowYear);
+    const yearSuffix = repeatRow.createSpan({ cls: "qdn-important-unit", text: "年" });
+
+    const remindRow = contentEl.createDiv("qdn-important-row");
+    remindRow.createSpan({ cls: "qdn-important-label", text: "提醒" });
+    remindRow.createSpan({ cls: "qdn-important-unit", text: "提前" });
+    const daysInput = remindRow.createEl("input", {
+      type: "number",
+      cls: "qdn-input qdn-important-number",
+      attr: { min: "0", max: "60", step: "1" },
+    });
+    daysInput.value = String(editing?.remindDaysBefore ?? 0);
+    remindRow.createSpan({ cls: "qdn-important-unit", text: "天" });
+    const timeInput = remindRow.createEl("input", { type: "time", cls: "qdn-input qdn-important-time" });
+    timeInput.value = normalizeReminderTime(editing?.remindTime);
+
+    const hint = contentEl.createDiv("qdn-important-hint");
+
+    const updateHint = () => {
+      const cal = calSelect.value as "solar" | "lunar";
+      const month = Number(monthSelect.value) || 1;
+      const day = Number(daySelect.value) || 1;
+      const repeat = repeatBox.checked;
+      const year = Number(yearInput.value) || nowYear;
+      const leap = leapBox.checked;
+      const reqDays = Math.max(0, Math.floor(Number(daysInput.value) || 0));
+      const time = normalizeReminderTime(timeInput.value);
+      const occurrence =
+        cal === "lunar"
+          ? lunarToSolar(repeat ? nowYear : year, month, day, leap)
+          : isValidSolarDate(repeat ? nowYear : year, month, day);
+      if (!occurrence) {
+        hint.setText("该日期在对应年份不存在，请检查（农历小月没有三十，闰月并非每年都有）");
+        return;
+      }
+      const occMoment = moment(occurrence, "YYYY-MM-DD", true);
+      const triggerDate = occMoment.clone().subtract(reqDays, "day").format("YYYY-MM-DD");
+      const dateText =
+        cal === "lunar" ? `农历${formatLunarMonthDay(month, day, leap)}` : `公历 ${month}月${day}日`;
+      hint.setText(`下次公历：${occurrence}（${dateText}）· 提醒：${triggerDate} ${time}`);
+    };
+
+    const syncYearVisibility = () => {
+      const oneTime = !repeatBox.checked;
+      yearInput.style.display = oneTime ? "" : "none";
+      yearSuffix.style.display = oneTime ? "" : "none";
+    };
+
+    const refreshDays = () => {
+      const prev = Number(daySelect.value) || editing?.day || 1;
+      const lunar = calSelect.value === "lunar";
+      let max = 30;
+      if (!lunar) {
+        const y = repeatBox.checked ? nowYear : Number(yearInput.value) || nowYear;
+        const mo = Number(monthSelect.value) || 1;
+        const first = moment(`${y}-${String(mo).padStart(2, "0")}-01`, "YYYY-MM-DD", true);
+        max = first.isValid() ? first.clone().endOf("month").date() : 31;
+      }
+      daySelect.empty();
+      for (let d = 1; d <= max; d++) {
+        daySelect.createEl("option", { text: `${d} 日`, attr: { value: String(d) } });
+      }
+      daySelect.value = String(Math.min(prev, max));
+      leapLabel.style.display = lunar ? "" : "none";
+      syncYearVisibility();
+      updateHint();
+    };
+
+    calSelect.addEventListener("change", refreshDays);
+    monthSelect.addEventListener("change", refreshDays);
+    daySelect.addEventListener("change", updateHint);
+    leapBox.addEventListener("change", updateHint);
+    repeatBox.addEventListener("change", refreshDays);
+    yearInput.addEventListener("change", refreshDays);
+    daysInput.addEventListener("input", updateHint);
+    timeInput.addEventListener("input", updateHint);
+    refreshDays();
+    daySelect.value = String(editing?.day ?? 1);
+    updateHint();
+
+    const buttonRow = contentEl.createDiv("qdn-actions");
+    buttonRow
+      .createEl("button", { text: "保存", cls: "mod-cta" })
+      .addEventListener("click", () => {
+        void this.submit({
+          name: nameInput.value.trim(),
+          calendar: calSelect.value as "solar" | "lunar",
+          month: Number(monthSelect.value) || 1,
+          day: Number(daySelect.value) || 1,
+          leapMonth: calSelect.value === "lunar" ? leapBox.checked : undefined,
+          repeat: repeatBox.checked,
+          year: repeatBox.checked ? undefined : Number(yearInput.value) || nowYear,
+          remindDaysBefore: Math.max(0, Math.floor(Number(daysInput.value) || 0)),
+          remindTime: normalizeReminderTime(timeInput.value),
+        });
+      });
+    if (editing) {
+      buttonRow
+        .createEl("button", { text: "删除" })
+        .addEventListener("click", () => {
+          void this.plugin.deleteImportantDay(editing.id).then(() => {
+            this.onChanged?.();
+            this.close();
+          });
+        });
+    }
+    buttonRow.createEl("button", { text: "取消" }).addEventListener("click", () => this.close());
+    window.setTimeout(() => nameInput.focus(), 50);
+  }
+
+  private async submit(data: Omit<ImportantDay, "id">) {
+    if (!data.name) {
+      new Notice("请输入名称");
+      return;
+    }
+    const nowYear = Number(moment().format("YYYY"));
+    const yearForCheck = data.repeat ? nowYear : data.year ?? nowYear;
+    const occ =
+      data.calendar === "lunar"
+        ? lunarToSolar(yearForCheck, data.month, data.day, !!data.leapMonth)
+        : isValidSolarDate(yearForCheck, data.month, data.day);
+    if (!occ) {
+      new Notice(
+        data.calendar === "lunar" ? "该农历日期不存在，请检查月份/日期/闰月" : "该公历日期不存在"
+      );
+      return;
+    }
+    const day: ImportantDay = {
+      id: this.day?.id ?? newTodoId(),
+      ...data,
+    };
+    await this.plugin.saveImportantDay(day);
+    this.onChanged?.();
+    this.close();
   }
 
   onClose() {
@@ -5117,8 +6030,9 @@ class RenameImageModal extends Modal {
       return;
     }
     try {
-      await this.app.vault.rename(this.file, newPath);
-      new Notice("已重命名");
+      // 重命名并主动改写全库引用链接（不依赖 Obsidian「自动更新内部链接」设置）
+      const updated = await this.plugin.renameImageFile(this.file, newPath);
+      new Notice(updated > 0 ? `已重命名，并更新 ${updated} 篇笔记中的引用` : "已重命名");
       this.close();
       this.onRenamed?.();
     } catch (e) {
@@ -5957,6 +6871,48 @@ class QuickDailyNoteSettingTab extends PluginSettingTab {
         });
       });
 
+    new Setting(containerEl).setName("重要日").setHeading();
+    containerEl.createEl("p", {
+      cls: "setting-item-description",
+      text: "生日、纪念日等重要日子：支持公历/农历，可按年重复或一次性；可设置提前几天几点提醒，日历面板会显示标记与当月列表。",
+    });
+    const importantList = containerEl.createDiv("qdn-important-setting-list");
+    const renderImportantSettingList = () => {
+      importantList.empty();
+      const days = this.plugin.settings.importantDays;
+      if (days.length === 0) {
+        importantList.createDiv({ cls: "qdn-important-setting-empty", text: "还没有重要日" });
+        return;
+      }
+      for (const day of days) {
+        new Setting(importantList)
+          .setName(day.name)
+          .setDesc(describeImportantDay(day))
+          .addExtraButton((btn) =>
+            btn
+              .setIcon("pencil")
+              .setTooltip("编辑")
+              .onClick(() => {
+                new ImportantDayModal(this.app, this.plugin, day, renderImportantSettingList).open();
+              })
+          )
+          .addExtraButton((btn) =>
+            btn
+              .setIcon("trash-2")
+              .setTooltip("删除")
+              .onClick(() => {
+                void this.plugin.deleteImportantDay(day.id).then(renderImportantSettingList);
+              })
+          );
+      }
+    };
+    renderImportantSettingList();
+    new Setting(containerEl).addButton((btn) =>
+      btn.setButtonText("+ 添加重要日").onClick(() => {
+        new ImportantDayModal(this.app, this.plugin, null, renderImportantSettingList).open();
+      })
+    );
+
     new Setting(containerEl).setName("邮件通知").setHeading();
 
     new Setting(containerEl)
@@ -6007,105 +6963,6 @@ class QuickDailyNoteSettingTab extends PluginSettingTab {
           })
       );
 
-    new Setting(containerEl).setName("云同步（daily-sync 服务）").setHeading();
-
-    new Setting(containerEl)
-      .setName("启用云同步")
-      .setDesc("开启后启动时、每 5 分钟自动同步，本地修改后约 3 秒自动推送；也可用命令「立即云同步」或点击状态栏指示手动触发。删除按墓碑同步到其他设备（移入本地回收站），冲突时保留本地版本并重新上传。")
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.syncState.enabled)
-          .onChange(async (value) => {
-            this.plugin.syncState.enabled = value;
-            await this.plugin.saveLocalData();
-            this.plugin.syncManager?.onConfigChanged();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName("服务端地址")
-      .setDesc("daily-sync 后端地址（自建服务），如 http://120.26.58.22:8080")
-      .addText((text) =>
-        text
-          .setPlaceholder("http://your-server:8080")
-          .setValue(this.plugin.syncState.serverUrl)
-          .onChange(async (value) => {
-            this.plugin.syncState.serverUrl = stripQuotes(value.trim());
-            await this.plugin.saveLocalData();
-            this.plugin.syncManager?.onConfigChanged();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName("账号")
-      .setDesc("daily-sync 服务端账号（与网页端登录同一套用户名密码）。只保存在本机 data.json，不随库同步。")
-      .addText((text) =>
-        text
-          .setPlaceholder("用户名")
-          .setValue(this.plugin.syncState.username)
-          .onChange(async (value) => {
-            this.plugin.syncState.username = stripQuotes(value.trim());
-            await this.plugin.saveLocalData();
-            this.plugin.syncManager?.onConfigChanged();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName("密码")
-      .setDesc("服务端登录密码。插件登录换取访问令牌（有效期约 2 小时，到期用 refresh 令牌自动续期，无需反复输入密码）。")
-      .addText((text) =>
-        text
-          .setPlaceholder("密码")
-          .setValue(this.plugin.syncState.password)
-          .onChange(async (value) => {
-            this.plugin.syncState.password = value;
-            await this.plugin.saveLocalData();
-            this.plugin.syncManager?.onConfigChanged();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName("同步范围")
-      .setDesc("「日记文件夹」只同步上方存放位置内的 .md 文件；「整个库」同步库内所有 .md 文件（.obsidian 等点开头目录除外）。云端已有的文件始终会被拉取到本地，不受此范围限制。附件（图片 / PDF）按引用同步：只上传被范围内日记引用到的那些，与其自身存在哪个目录无关。")
-      .addDropdown((drop) =>
-        drop
-          .addOption("folder", "日记文件夹")
-          .addOption("vault", "整个库")
-          .setValue(this.plugin.syncState.scope)
-          .onChange(async (value) => {
-            this.plugin.syncState.scope = value as "folder" | "vault";
-            await this.plugin.saveLocalData();
-          })
-      );
-
-    const syncStatusSetting = new Setting(containerEl)
-      .setName("手动同步")
-      .setDesc("");
-    const refreshSyncDesc = () => {
-      const s = this.plugin.syncState;
-      const time = s.lastSyncAt
-        ? new Date(s.lastSyncAt).toLocaleString()
-        : "从未同步";
-      syncStatusSetting.setDesc(
-        `上次同步：${time}；游标 v${s.cursor}；已同步 ${Object.keys(s.hashes).length} 个文件、${Object.keys(s.attachmentHashes).length} 个附件。` +
-          (s.serverUrl && s.username && s.password ? "" : "（尚未配置地址与账号密码）")
-      );
-    };
-    refreshSyncDesc();
-    syncStatusSetting
-      .addButton((btn) =>
-        btn.setButtonText("立即同步").setCta().onClick(async () => {
-          await this.plugin.syncManager?.syncNow("manual");
-          refreshSyncDesc();
-        })
-      )
-      .addButton((btn) =>
-        btn.setButtonText("重置并全量拉取").onClick(async () => {
-          this.plugin.syncManager?.resetCursorAndSync();
-          refreshSyncDesc();
-        })
-      );
-
     new Setting(containerEl).setName("使用说明").setHeading();
 
     const help = containerEl.createDiv("qdn-help");
@@ -6128,6 +6985,8 @@ class QuickDailyNoteSettingTab extends PluginSettingTab {
 
     addSection("定时提醒", [
       "设置提醒时间后，到点提醒添加待办或检查未完成待办，点击通知可直接打开日历面板。",
+      "每条待办可单独设置提醒：在待办行尾 ⋯ 菜单选「设置提醒」（或点击行内提醒标签），设置提前几天 + 几点。",
+      "设置 → 重要日：支持公历/农历、每年重复或一次性，可设置提前几天几点提醒；日历面板会在当天标星并列出当月重要日。",
     ]);
 
     addSection("标题等级", [

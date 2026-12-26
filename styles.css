@@ -1159,13 +1159,21 @@ body.qdn-bg-image .titlebar::before {
   position: absolute;
   inset: 0;
   z-index: -1;
-  background-image: var(--qdn-bg-titlebar);
-  background-size: var(--qdn-titlebar-bg-size, cover);
-  background-position: var(--qdn-titlebar-bg-pos, center);
-  background-repeat: no-repeat;
+  /* 第一层是主题色玻璃 tint：壁纸亮区会把浅色图标/文字吞掉（看起来“透明”），
+     垫一层深色半透明底后顶栏按钮在任意壁纸上都清晰，同时与内容区有明显分界 */
+  background-image: linear-gradient(var(--qdn-titlebar-tint), var(--qdn-titlebar-tint)), var(--qdn-bg-titlebar);
+  background-size: 100% 100%, var(--qdn-titlebar-bg-size, cover);
+  background-position: 0 0, var(--qdn-titlebar-bg-pos, center);
+  background-repeat: no-repeat, no-repeat;
   opacity: var(--qdn-bg-opacity, 0.6);
   filter: blur(var(--qdn-bg-blur, 0px)) brightness(var(--qdn-bg-brightness, 100%)) contrast(var(--qdn-bg-contrast, 100%));
   pointer-events: none;
+}
+body.qdn-bg-image {
+  --qdn-titlebar-tint: color-mix(in srgb, #000 42%, transparent);
+}
+body.qdn-bg-image.theme-light {
+  --qdn-titlebar-tint: color-mix(in srgb, #fff 55%, transparent);
 }
 
 /* 当前主标签页用主题自己的 tab 背景色：标签左右下角的圆角伪元素也是这个色
@@ -1232,21 +1240,23 @@ body.qdn-bg-image .workspace-tab-header-container .workspace-tab-header-inner-cl
   opacity: 1 !important;
 }
 
-/* 顶栏玻璃层（z-index: 30）会盖住左右侧栏在同一个顶部行的标签头——
-   它们不在 .titlebar 里，但视觉上位于顶栏。只抬“可点击的标签本身”到玻璃层之上，
-   不要抬整个标签头容器：容器宽度包含右侧窗口控制区域，抬上去会挡住
-   最小化/最大化/关闭按钮。侧栏开关则通过抬它所在的 ribbon 层级显示，
-   不能改它自己的 position（否则会从标题栏左上角掉到 ribbon 第一行）。
-   主标签栏的非当前标签同样没有自己的 z-index，也要一起抬；否则只有当前标签可见。 */
+/* 顶栏玻璃层（.titlebar 带 z-index，Obsidian 1.16 起为 60，旧版 30）会盖住
+   左右侧栏在同一个顶部行的标签头——它们不在 .titlebar 里，但视觉上位于顶栏。
+   只抬“可点击的标签本身”到玻璃层之上，不要抬整个标签头容器：容器宽度包含
+   右侧窗口控制区域，抬上去会挡住最小化/最大化/关闭按钮。侧栏开关则通过抬
+   它所在的 ribbon 层级显示，不能改它自己的 position（否则会从标题栏左上角
+   掉到 ribbon 第一行）。主标签栏的非当前标签同样没有自己的 z-index，也要
+   一起抬；否则只有当前标签可见。 --qdn-top-z 由 main.ts 按 .titlebar 实际
+   计算出的 z-index + 1 注入（版本升到 1.16 后 60 盖住了写死的 31）。 */
 body.qdn-bg-image .workspace-ribbon.side-dock-ribbon {
-  z-index: 31 !important;
+  z-index: var(--qdn-top-z, 70) !important;
 }
 body.qdn-bg-image .workspace-split.mod-left-split .workspace-tabs.mod-top .workspace-tab-header,
 body.qdn-bg-image .workspace-split.mod-right-split .workspace-tabs.mod-top .workspace-tab-header,
 body.qdn-bg-image .workspace-split.mod-root .workspace-tabs.mod-top .workspace-tab-header,
 body.qdn-bg-image .workspace-tab-header-new-tab {
   position: relative !important;
-  z-index: 31 !important;
+  z-index: var(--qdn-top-z, 70) !important;
 }
 
 /* 左右侧栏开关：保持原来的 absolute 定位，只把背景换成玻璃（不要深色块） */
@@ -1256,7 +1266,7 @@ body.qdn-bg-image .sidebar-toggle-button.mod-right {
   background-image: none !important;
   color: var(--text-normal) !important;
   --icon-color: var(--text-normal);
-  z-index: 31 !important;
+  z-index: var(--qdn-top-z, 70) !important;
 }
 
 /* 侧栏开关的图标字形本身是一个“圆角方块”：透明背景下它的内部会直接露出
@@ -1506,8 +1516,148 @@ body.is-mobile .qdn-cal-weekday {
   margin-top: 10px;
 }
 
-/* 状态栏同步指示的显隐（用类控制，避免直接写内联 style.display） */
-.qdn-sync-hidden {
-  display: none;
+/* 待办独立提醒标签（行内小胶囊，点击修改） */
+.qdn-todo-remind-tag {
+  flex-shrink: 0;
+  margin-right: 24px;
+  padding: 1px 6px;
+  font: inherit;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  background: var(--qdn-chip-bg);
+  border: 1px solid var(--qdn-card-border);
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.12s ease, background-color 0.12s ease;
+}
+.qdn-todo-remind-tag:hover {
+  color: var(--qdn-accent-text);
+  background: var(--qdn-hover);
+}
+.qdn-todo-completed .qdn-todo-remind-tag {
+  opacity: 0.55;
+}
+
+/* 日历格：重要日右上角小星（绝对定位，不影响日期数字与底部日记圆点） */
+.qdn-cal-important-mark {
+  position: absolute;
+  top: 1px;
+  right: 3px;
+  font-size: 8px;
+  line-height: 1;
+  color: var(--qdn-accent);
+  pointer-events: none;
+}
+.qdn-cal-selected .qdn-cal-important-mark {
+  color: var(--qdn-on-accent);
+}
+
+/* 日历卡片内当月重要日列表 */
+.qdn-important-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--qdn-card-border);
+}
+.qdn-important-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.qdn-important-item:hover {
+  background: var(--qdn-hover);
+}
+.qdn-important-date {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--qdn-accent-text);
+}
+.qdn-important-names {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-normal);
+}
+.qdn-important-today .qdn-important-date::after {
+  content: " 今天";
+  font-size: 9px;
+}
+
+/* 设置面板：重要日列表 */
+.qdn-important-setting-list {
+  margin-bottom: 4px;
+}
+.qdn-important-setting-empty {
+  padding: 6px 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* 待办提醒 / 重要日 弹窗表单行 */
+.qdn-reminder-row,
+.qdn-important-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+  font-size: 13px;
+}
+.qdn-reminder-label,
+.qdn-important-label {
+  flex: 0 0 56px;
+  color: var(--text-muted);
+}
+.qdn-modal .qdn-reminder-row .qdn-input,
+.qdn-modal .qdn-important-row .qdn-input {
+  width: auto;
+  margin: 0;
+}
+.qdn-modal .qdn-important-name {
+  flex: 1;
+  min-width: 0;
+}
+.qdn-modal .qdn-reminder-number,
+.qdn-modal .qdn-important-number,
+.qdn-modal .qdn-important-year {
+  width: 64px;
+}
+.qdn-modal .qdn-important-select {
+  min-width: 72px;
+}
+.qdn-important-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.qdn-important-unit,
+.qdn-reminder-unit {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.qdn-reminder-preview {
+  padding: 6px 8px;
+  margin: 4px 0 8px;
+  font-size: 13px;
+  color: var(--text-normal);
+  background: var(--qdn-chip-bg);
+  border-radius: 8px;
+  word-break: break-word;
+}
+.qdn-reminder-hint,
+.qdn-important-hint {
+  margin: 4px 0 10px;
+  font-size: 11.5px;
+  color: var(--text-muted);
 }
 
